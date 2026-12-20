@@ -17,6 +17,7 @@ const DEFAULTS = {
   negotiationTimeoutMs: 10000,
   offerLifetimeMs: 30000,
   combatOfferDelayMs: 0,
+  allowMovement: false,
   combatQuietMs: 1,
   inputAckTimeoutMs: 1500
 };
@@ -24,7 +25,7 @@ const DEFAULTS = {
 module.exports = function AutoSale(mod) {
   const configPath = path.join(__dirname, 'config.json');
   let config = readConfig(true), current = null, nextTimer = null, watchdog = null;
-  let closed = false, logFile = null, lastOffer = null, serial = 0;
+  let closed = false, logFile = null, lastOffer = null, serial = 0, lastResult = '';
   const queue = [], recent = new Map(), visibleContracts = new Map(), hooks = [];
   let action = null, pendingInput = null, inputUntil = 0, quietUntil = 0, moving = false;
   let inputGeneration = 0, pendingGeneration = 0;
@@ -45,7 +46,7 @@ module.exports = function AutoSale(mod) {
   function validate(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Expected a settings object');
     const result = Object.assign({}, DEFAULTS, value);
-    for (const key of ['enabled', 'captureOnly', 'unattendedManual']) if (typeof result[key] !== 'boolean') throw Error(key + ' must be true or false');
+    for (const key of ['enabled', 'captureOnly', 'unattendedManual', 'allowMovement']) if (typeof result[key] !== 'boolean') throw Error(key + ' must be true or false');
     for (const key of ['autoAcceptPercent', 'autoRejectBelowPercent', 'autoRejectAbovePercent', 'rejectChancePercent']) {
       if (!Number.isInteger(result[key]) || result[key] < 0 || result[key] > (key === 'rejectChancePercent' ? 100 : 10000)) throw Error('Invalid ' + key);
     }
@@ -147,16 +148,17 @@ module.exports = function AutoSale(mod) {
     const family = skillFamily(a);
     return family !== null && family === skillFamily(b);
   }
+  function movementBlocks() { return moving && !config.allowMovement; }
   function safeToRequest() {
     // Observe real server actions, not emulators' early client animation ends.
     // Never cancel a skill or force an attempt after an arbitrary wait limit.
-    return action === null && !moving && inputUntil <= Date.now() && quietUntil <= Date.now() &&
+    return action === null && !movementBlocks() && inputUntil <= Date.now() && quietUntil <= Date.now() &&
       mod.game.me.alive !== false && !mod.game.me.mounted && !mod.game.isInLoadingScreen;
   }
   function requestBlockers() {
     const now = Date.now(), result = [];
     if (action !== null) result.push('server-action');
-    if (moving) result.push('movement');
+    if (movementBlocks()) result.push('movement');
     if (inputUntil > now) result.push('pending-input');
     if (quietUntil > now) result.push('outgoing-quiet');
     if (mod.game.me.alive === false) result.push('dead');
@@ -211,7 +213,7 @@ module.exports = function AutoSale(mod) {
     if (queue[index].decision === 1 && !safeToRequest()) {
       recordWait(queue[index]);
       const wait = Math.max(inputUntil, quietUntil) - now;
-      schedule(action !== null || moving || wait <= 0 ? 50 : Math.min(50, wait)); return;
+      schedule(action !== null || movementBlocks() || wait <= 0 ? 50 : Math.min(50, wait)); return;
     }
     const offer = queue.splice(index, 1)[0];
     if (offer.decision === -1) {
@@ -251,6 +253,7 @@ module.exports = function AutoSale(mod) {
   }
   function finish(reason) {
     if (!current) return;
+    lastResult = reason;
     record('FINISH', { reason, attempts: current.attempts });
     current.finished = true;
     recent.delete(current.playerId + '-' + current.listing);
@@ -289,11 +292,14 @@ module.exports = function AutoSale(mod) {
       beginRequest(offer, source || 'retry-window'); return;
     }
     if (remaining <= 0) recordWait(offer);
+    // A stop or release can open a short gap before the next skill.
+    const guardMs = Math.max(inputUntil, quietUntil) - Date.now();
+    const checkIn = guardMs > 0 && !movementBlocks() && !action ? Math.min(50, guardMs) : 50;
     // Keep ownership while waiting: a late acceptance stops the retry timer.
     watchdog = mod.setTimeout(() => {
       watchdog = null;
       if (current === offer && offer.phase === 'retry-wait') pump();
-    }, remaining > 0 ? remaining : 50);
+    }, remaining > 0 ? remaining : checkIn);
   }
   function owned(event) {
     return current && current.contracts.get(event.type) === event.id;
@@ -357,13 +363,18 @@ module.exports = function AutoSale(mod) {
   hook('S_REQUEST_CONTRACT', mod.majorPatchVersion >= 108 ? 2 : 1, event => {
     record('CONTRACT_OPEN', { type: event.type, id: event.id, dataLength: event.data && event.data.length });
     if (current && isNegotiation(event.type) && matchesOfferContract(event)) {
+      if (owned(event)) return false;
+      if (event.type === PENDING && current.contracts.has(NEGOTIATION)) return false;
       if (current.phase === 'cancelling') {
         current.contract = { type: event.type, id: event.id }; current.contracts.set(event.type, event.id);
         cancelOwned(current); return false;
       }
       current.contract = { type: event.type, id: event.id }; current.contracts.set(event.type, event.id);
       current.handshakeAccepted = true;
-      current.phase = 'negotiating'; armWatchdog(config.negotiationTimeoutMs); return false;
+      if (current.phase !== 'closing') {
+        current.phase = 'negotiating'; armWatchdog(config.negotiationTimeoutMs);
+      }
+      return false;
     }
     if (current && isNegotiation(event.type)) record('CONTRACT_IGNORED', { type: event.type, id: event.id, reason: 'offer-identity-mismatch' });
   });
@@ -387,7 +398,15 @@ module.exports = function AutoSale(mod) {
       current.contract = { type: event.type, id: event.id }; current.contracts.set(event.type, event.id);
     }
     if (owned(event)) {
-      if (current.phase !== 'cancelling') { current.handshakeAccepted = true; current.phase = 'negotiating'; armWatchdog(config.negotiationTimeoutMs); }
+      if (current.phase !== 'cancelling' && current.phase !== 'closing' &&
+          current.contract && current.contract.type === event.type &&
+          (current.acceptedType !== event.type || current.acceptedId !== event.id)) {
+        current.acceptedType = event.type;
+        current.acceptedId = event.id;
+        current.handshakeAccepted = true;
+        current.phase = 'negotiating';
+        armWatchdog(config.negotiationTimeoutMs);
+      }
       return false;
     }
   });
@@ -408,14 +427,37 @@ module.exports = function AutoSale(mod) {
     try { price = BigInt(event.price); } catch (_) { retry('invalid-price'); return false; }
     if (price < current.offeredPrice) { cancelAndFinish('price-below-accepted-offer', false); return false; }
     if (event.sellerStage < current.lastSellerStage) return false;
-    current.lastSellerStage = event.sellerStage;
     if (current.phase === 'closing') return false;
-    current.phase = 'negotiating'; armWatchdog(config.negotiationTimeoutMs);
+    // Repeated snapshots are not progress. Never keep a stalled sale alive on duplicates.
+    if (event.sellerStage > current.lastSellerStage || event.buyerStage > current.bestBuyerStage) {
+      current.bestBuyerStage = Math.max(current.bestBuyerStage ?? -1, event.buyerStage);
+      armWatchdog(config.negotiationTimeoutMs);
+    }
+    current.lastSellerStage = event.sellerStage;
+    current.phase = 'negotiating';
     if (event.buyerStage === 2 && (event.sellerStage === 0 || event.sellerStage === 1)) {
       const stage = event.sellerStage + 1;
       if (!current.confirmedStages.has(stage)) {
-        current.confirmedStages.add(stage); armWatchdog(config.negotiationTimeoutMs);
-        send('C_TRADE_BROKER_DEAL_CONFIRM', { listing: current.listing, stage });
+        const owner = current;
+        if (owner.blockedStage === stage && Date.now() < owner.retryAfter) return false;
+        // Reserve before dispatch. Only an explicit local rejection proves no send.
+        owner.confirmedStages.add(stage);
+        try {
+          const sent = send('C_TRADE_BROKER_DEAL_CONFIRM', { listing: owner.listing, stage });
+          if (current !== owner || owner.phase !== 'negotiating') return false;
+          if (sent === false) {
+            owner.confirmedStages.delete(stage);
+            owner.blockedStage = stage;
+            owner.retryAfter = Date.now() + config.retryDelayMs;
+            record('CONFIRM_BLOCKED', { stage });
+          } else {
+            owner.blockedStage = null;
+            armWatchdog(config.negotiationTimeoutMs);
+          }
+        } catch (error) {
+          record('CONFIRM_UNCERTAIN', { stage, reason: error.message });
+          mod.warn('Sale confirmation delivery uncertain. No replay. ' + error.message);
+        }
       }
     } else if (event.buyerStage === 2 && event.sellerStage === 2) {
       current.phase = 'closing'; armWatchdog(config.requestTimeoutMs);
@@ -550,10 +592,9 @@ module.exports = function AutoSale(mod) {
   }, observation);
   hook('C_PLAYER_LOCATION', 5, event => {
     remember('C_PLAYER_LOCATION', event);
-    // Protocol: 7 = stop/landing, 9 = stop swimming. Continued movement is not
-    // a safe contract window; no position packets are fabricated or held.
+    // Track motion for diagnostics even when it does not gate broker requests.
     moving = event.type !== 7 && event.type !== 9;
-    if (!moving) { quietUntil = Date.now() + config.combatQuietMs; wakeQueued(); }
+    if (!config.allowMovement && !moving) { quietUntil = Date.now() + config.combatQuietMs; wakeQueued(); }
   }, observation);
   const serverObservation = { order: Number.MAX_SAFE_INTEGER, filter: { fake: false, modified: null, silenced: null } };
   // Read original server IDs before animation modules translate them into
@@ -616,6 +657,7 @@ module.exports = function AutoSale(mod) {
     }
   });
   function reset(reason, cancel) {
+    lastResult = '';
     if (cancel) cancelOwned(current);
     record('RESET', { reason }); clearTimers(); current = null; queue.length = 0; recent.clear(); visibleContracts.clear(); lastOffer = null;
     if (['login', 'lobby', 'map-change', 'unload'].includes(reason)) {
@@ -670,7 +712,10 @@ module.exports = function AutoSale(mod) {
           recordState('status');
           message('Auto Sale ' + (config.captureOnly ? 'CAPTURE (automation paused)' : config.enabled ? 'ON' : 'OFF') + ' | accept ' + config.autoAcceptPercent + '% | ' + (current ? current.phase + ', attempt ' + current.attempts : 'idle') + ' | queued ' + queue.length +
             ((queue.length || current && current.phase === 'retry-wait') && blockers.length ? ' | waiting: ' + blockers.join(', ') : '') +
-            (windows.length ? ' | windows: ' + windows.map(window => window.type + ':' + window.id).join(', ') : '') + ' | log ' + (logFile ? 'ON' : 'OFF')); break;
+            (windows.length ? ' | windows: ' + windows.map(window => window.type + ':' + window.id).join(', ') : '') +
+            (current && current.blockedStage ? ' | locally blocked confirmation ' + current.blockedStage : '') +
+            (current && current.bestBuyerStage !== undefined ? ' | seller ' + current.lastSellerStage + ', buyer peak ' + current.bestBuyerStage : '') +
+            (lastResult ? ' | last: ' + lastResult : '') + ' | log ' + (logFile ? 'ON' : 'OFF')); break;
         }
         default: message('sale on/off/status/reload/retry/log/capture | sale accept <percent>');
       }

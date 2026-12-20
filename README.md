@@ -4,21 +4,25 @@ Trade Broker offer automation. Author: CEM.
 
 Automatically handles offers that meet your configured price threshold. Confirmations are sent immediately when the server reports the required sale stage. The module does not send skill or movement packets.
 
-The first automatic request observes real server action ends. At a matching end, it sends immediately if the existing input, movement and outgoing quiet checks are already clear. It does not add another timer delay after that confirmation. A pending next skill still blocks the request. Movement waits for the game's stop packet; combat itself does not block sales. Automatic request replies stay hidden from the client so they do not enter its native request UI state.
+The first automatic request observes real server action ends. At a matching end, it sends immediately if the existing input, movement and outgoing quiet checks are already clear. It does not add another timer delay after that confirmation. A pending next skill still blocks the request. Set `allowMovement` to `true` in `config.json` to allow initial requests and retries while moving, in or out of combat. The default is `false` when omitted. Active skills, block actions and pending inputs still take priority. Automatic request replies stay hidden from the client so they do not enter its native request UI state.
 
-Action matching uses the original server IDs before animation modules change them into client prediction IDs. Outbound stop/release events use the quiet timer so their packets go to the server first. All guards are checked again before sending the request.
+Action matching uses the original server IDs before animation modules change them into client prediction IDs. Guarded stop and input release events use the quiet timer so their packets go to the server first. All guards are checked again before sending the request.
 
 Server acknowledgements can use a different suffix from the sent skill (for example, `30200` → `30230`). These variants clear the input guard. Synthetic retries of the same acknowledged action do not create a new wait; new physical inputs remain guarded.
 
 A skill refusal hidden from the game client does not clear the outstanding input: an emulator may still be retrying it. Acknowledgement, release or the bounded input deadline resolves that guard. A block ending alone does not create a free window while another input is pending.
 
-Continuous attacks or movement can postpone the request until a suitable window. Pending automatic offers stay queued without a time limit. An unanswered or refused initial request retries after `retryDelayMs` (default 100 ms), checking the same gameplay guards each time. Each sent request waits for its response timeout before another attempt; requests never overlap. Buyer approval is still required.
+Continuous attacks or a configured movement guard can postpone the request until a suitable window. Pending automatic offers stay queued without a time limit. An unanswered or refused initial request retries after `retryDelayMs` (default 100 ms), checking the same gameplay guards each time. Each sent request waits for its response timeout before another attempt; requests never overlap. Buyer approval is still required.
 
 Window tracking follows the final client-visible packets, including windows opened or closed locally by other modules. A forwarded native cancellation or rejection clears only its matching contract type and ID, even without a server closing reply. Hidden or synthetic outgoing packets do not release a visible window; the broker-specific close clears only the broker window.
 
 Once the server accepts a request, the module handles the negotiation instead of reopening it. Buyer rejection, client cancellation, map/session changes and `sale off` stop the operation. A final sale confirmation is never replayed after an uncertain result. The game offer message remains visible for manual Negotiate.
 
 Negotiation contracts are matched using their embedded player/listing information and item, quantity and price. Display names are not used to identify the buyer: this server can place the seller's name in those fields.
+
+A refused request rechecks a short input or movement release deadline before the next regular poll. Duplicate contract and deal updates do not extend a stalled negotiation. A late pending contract cannot replace an active negotiation.
+
+Only an explicit local dispatch failure allows another confirmation attempt. It requires a fresh eligible server update after the configured retry delay. A sent or uncertain confirmation is never repeated. Use `sale status` to see blocked stages, the highest buyer stage and the last outcome. A closed contract alone does not prove a sale.
 
 ## Installation
 
